@@ -1,0 +1,12 @@
+{"model": "kimi", "ep": 8, "tokens_per_rank": 4, "median_us": 512.58, "samples_us": [551.41, 539.46, 512.58, 486.53, 483.93], "status": "PASS"}
+{"model": "kimi", "ep": 8, "tokens_per_rank": 8, "median_us": 655.94, "samples_us": [655.94, 655.86, 656.07, 658.16, 655.45], "status": "PASS"}
+{"model": "kimi", "ep": 8, "tokens_per_rank": 16, "median_us": 810.18, "samples_us": [808.96, 811.33, 810.69, 810.02, 810.18], "status": "PASS"}
+{"model": "kimi", "ep": 8, "tokens_per_rank": 32, "median_us": 869.53, "samples_us": [870.72, 869.53, 872.11, 868.74, 868.3], "status": "PASS"}
+{"model": "glm", "ep": 8, "tokens_per_rank": 4, "median_us": 322.27, "samples_us": [322.85, 322.68, 320.01, 322.27, 319.21], "status": "PASS"}
+{"model": "glm", "ep": 8, "tokens_per_rank": 8, "median_us": 336.22, "samples_us": [332.53, 336.22, 337.4, 340.3, 335.76], "status": "PASS"}
+{"model": "glm", "ep": 8, "tokens_per_rank": 16, "median_us": 345.44, "samples_us": [353.18, 343.01, 345.44, 341.78, 356.84], "status": "PASS"}
+{"model": "glm", "ep": 8, "tokens_per_rank": 32, "median_us": 344.84, "samples_us": [344.84, 342.56, 346.16, 348.68, 343.31], "status": "PASS"}
+{"model": "dsv41", "ep": 8, "tokens_per_rank": 4, "median_us": 327.65, "samples_us": [329.36, 326.71, 327.65, 342.55, 322.26], "status": "PASS"}
+{"model": "dsv41", "ep": 8, "tokens_per_rank": 8, "median_us": 356.38, "samples_us": [356.38, 359.45, 357.01, 355.84, 353.67], "status": "PASS"}
+{"model": "dsv41", "ep": 8, "tokens_per_rank": 16, "median_us": 413.61, "samples_us": [413.61, 412.64, 413.6, 414.7, 421.64], "status": "PASS"}
+{"model": "dsv41", "ep": 8, "tokens_per_rank": 32, "median_us": 434.82, "samples_us": [432.55, 433.63, 434.82, 435.83, 438.31], "status": "PASS"}
