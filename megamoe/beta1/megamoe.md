@@ -41,6 +41,26 @@ test -s "$MM_ROOT/recipe/beta1-single-node.patch"
 
 公网来源为 quay.io 及其镜像层重定向地址、github.com、repo.huaweicloud.com、download.pytorch.org 和 files.pythonhosted.org。宿主机和 Docker daemon 各自需要能访问其下载源。按不可变摘要校验镜像；即使目标机通过其他标签加载了同一 image ID，也可直接使用。
 
+### 按流量计费时选择下载源
+
+2026-12-15 在一台 ARM64 跳板机上，下载同一份 NumPy wheel 时，华为云镜像完整下载约 14.25 MB，平均 82.1 MB/s。files.pythonhosted.org 的 18 秒请求仅收到约 0.24 MB。Quay 大层的单连接分段请求约 0.09–0.10 MB/s。样本时长、缓存和路由有差异，以上数值只用于说明当次选源，不能代表实例带宽上限。
+
+- RPM 已使用 repo.huaweicloud.com。对清单中来自 files.pythonhosted.org 的 wheel，可将 URL 前缀 `https://files.pythonhosted.org/packages/` 替换为 `https://mirrors.huaweicloud.com/repository/pypi/packages/`。保留文件名和 SHA-256。若镜像缺包，只回退缺失或校验失败的文件。PyTorch 专用源的 CPU wheel 沿用清单地址。
+- 对 Quay 基础镜像，可在生成的 `recipe/base.sh` 中仅将 `quay.io/ascend/cann@` 换成 `quay.nju.edu.cn/ascend/cann@`。当次两个源的 manifest 摘要一致。保留原摘要及 arm64 image ID 检查。若镜像源不可用，先停止该拉取，再切回上游。
+- 已有缓存时先核对 image ID 和依赖哈希。每份文件只启动一个下载任务，避免同时运行全量拉取和分段下载。跨源续传时确认 HTTP 206 和 Content-Range 与缺失区间一致，并逐层校验 SHA-256。Docker 拉取与外部分片工具通常不能互用未完成的缓存。
+
+以下命令在生成配方后、首次预取前执行。按需选择对应行。先保留一份原始配方，便于回退。
+
+```bash
+cd "$MM_ROOT/recipe"
+cp -n downloads.tsv downloads.tsv.upstream
+cp -n base.sh base.sh.upstream
+sed -i 's|https://files\.pythonhosted\.org/packages/|https://mirrors.huaweicloud.com/repository/pypi/packages/|g' downloads.tsv
+sed -i 's|quay\.io/ascend/cann@|quay.nju.edu.cn/ascend/cann@|g' base.sh
+```
+
+### 执行预取
+
 ```bash
 bash "$MM_ROOT/recipe/base.sh"
 python3 "$MM_ROOT/recipe/fetch.py" "$MM_ROOT/inputs"
