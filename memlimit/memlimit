@@ -1,0 +1,353 @@
+#!/usr/bin/env python3
+"""Reserve Ascend HBM on one host. No hardware settings are changed."""
+import argparse
+import contextlib
+from concurrent.futures import ThreadPoolExecutor
+import ctypes as C
+import json
+import math
+import os
+import re
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+MIB = 1 << 20
+GIB = 1 << 30
+PAGE = 2 * MIB
+CHUNK = GIB
+# Keep headroom for small changes in runtime allocations during setup.
+MARGIN = 4 * MIB
+TOLERANCE = 12 * MIB
+ACL_HBM_MEM = 1
+ACL_MEM_MALLOC_HUGE_FIRST = 0
+
+
+def devices(value):
+    ids = []
+    for item in value.split(','):
+        if not re.fullmatch(r'[0-9]+(-[0-9]+)?', item):
+            raise ValueError('设备号格式应为 6,7 或 4-7')
+        bounds = [int(x) for x in item.split('-')]
+        if not 0 <= bounds[0] <= bounds[-1] <= 1023:
+            raise ValueError('无效设备范围')
+        ids.extend(range(bounds[0], bounds[-1] + 1))
+    return sorted(set(ids))
+
+
+def size(value):
+    n = float(value)
+    if not math.isfinite(n) or not 0 < n <= 1024:
+        raise ValueError('无效容量')
+    return math.ceil(n * GIB)
+
+
+def gib(n):
+    return f'{n/GIB:.4f} GiB'
+
+
+def plan(free, target, reserve):
+    if target is not None:
+        if target > free:
+            raise ValueError(f'当前仅空闲 {gib(free)}，无法增加到 {gib(target)}')
+        amount = max(0, free - target - MARGIN) // PAGE * PAGE
+    else:
+        amount = (reserve + PAGE - 1) // PAGE * PAGE
+    if amount == 0:
+        raise ValueError('当前空闲量已在目标的 6 MiB 内，无需预占')
+    if free - amount < GIB:
+        raise ValueError('预占后须至少留 1 GiB，已取消')
+    return amount
+
+
+def smi(*args):
+    return subprocess.check_output(['npu-smi', 'info', *args], text=True,
+                                   stderr=subprocess.STDOUT, timeout=30)
+
+
+def host_memory():
+    # npu-smi 25.1.rc2 / 950DT. Querying idle cards must not create contexts.
+    rows = smi().splitlines()
+    result = {}
+    for i, row in enumerate(rows[:-1]):
+        dev = re.match(r'\|\s*(\d+)\s*\|\s*Ascend950DT\b', row)
+        usage = re.search(r'(\d+)\s*/\s*(\d+)\s*\|\s*$', rows[i+1])
+        if dev and usage:
+            used, total = map(int, usage.groups())
+            result[int(dev[1])] = (total - used) * MIB, total * MIB
+    return result
+
+
+def check_idle(dev):
+    info = smi('-t', 'proc-mem', '-i', str(dev))
+    if 'No process in device' not in info or 'Process id' in info:
+        raise RuntimeError(f'NPU {dev} 有进程或无法确认空闲，整组取消。请先检查 npu-smi info')
+
+
+def check(rc, name):
+    if rc:
+        raise RuntimeError(f'{name} 返回 {rc}')
+
+
+def memory(lib):
+    free, total = C.c_size_t(), C.c_size_t()
+    check(lib.aclrtGetMemInfo(ACL_HBM_MEM, C.byref(free), C.byref(total)), 'aclrtGetMemInfo')
+    if not 0 <= free.value <= total.value or total.value == 0:
+        raise RuntimeError('ACL 返回的 HBM 容量无效')
+    return free.value, total.value
+
+
+@contextlib.contextmanager
+def device(dev):
+    lib = C.CDLL('libascendcl.so')
+    with contextlib.ExitStack() as cleanup:
+        def release(fn, *args):
+            check(fn(*args), fn.__name__)
+
+        check(lib.aclInit(None), 'aclInit')
+        cleanup.callback(release, lib.aclFinalize)
+        physical = C.c_int32(-1)
+        check(lib.aclrtGetPhyDevIdByUserDevId(dev, C.byref(physical)), '查询物理卡号')
+        if physical.value != dev:
+            raise RuntimeError(f'设备映射 {dev} -> {physical.value}，请在未重映射的宿主机运行')
+        check_idle(dev)
+        check(lib.aclrtSetDevice(dev), 'aclrtSetDevice')
+        cleanup.callback(release, lib.aclrtResetDevice, dev)
+
+        def allocate(n):
+            ptr = C.c_void_p()
+            check(lib.aclrtMalloc(C.byref(ptr), C.c_size_t(n), ACL_MEM_MALLOC_HUGE_FIRST),
+                  'aclrtMalloc')
+            cleanup.callback(release, lib.aclrtFree, ptr)
+        yield lib, allocate
+
+
+def address(dev):
+    # Linux abstract sockets disappear automatically when the worker exits.
+    return f'\0ascend-memlimit-v1-{dev}'
+
+
+def channel():
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    s.settimeout(120)
+    return s
+
+
+def peer_uid(s):
+    return struct.unpack('3i', s.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1]
+
+
+def worker(dev, fd, args):
+    startup = socket.socket(fileno=fd)
+    stopping = False
+    reply = None
+
+    def stop(*_):
+        nonlocal stopping
+        stopping = True
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    try:
+        with channel() as server:
+            server.bind(address(dev))
+            with device(dev) as (lib, allocate):
+                before, total = memory(lib)
+                amount = plan(before, args.free_gib, args.reserve_gib)
+                details = f'ACL 总量 {gib(total)}，初始空闲 {gib(before)}'
+                if args.dry_run:
+                    message = f'{details}，计划预占 {gib(amount)}，预计剩余 {gib(before-amount)}'
+                else:
+                    floor = args.free_gib or GIB
+                    held = 0
+                    while held < amount:
+                        if stopping:
+                            raise RuntimeError('操作取消')
+                        free, _ = memory(lib)
+                        block = min(CHUNK, amount - held)
+                        if free - block < floor:
+                            raise RuntimeError('空闲容量发生变化，取消申请')
+                        allocate(block)
+                        held += block
+                    free, _ = memory(lib)
+                    if free < floor or (args.free_gib and free - floor > TOLERANCE):
+                        raise RuntimeError(f'实际剩余 {gib(free)} 超出允许范围，取消申请')
+                    if stopping:
+                        raise RuntimeError('操作取消')
+                    server.listen(8)
+                    server.settimeout(0.5)
+                    startup.send(json.dumps([True, f'{details}，预占 {gib(held)}，剩余 {gib(free)}，PID {os.getpid()}']).encode())
+                    startup.close()
+                    end = time.monotonic() + args.ttl if args.ttl else None
+                    while not stopping and (end is None or time.monotonic() < end):
+                        try:
+                            conn, _ = server.accept()
+                        except socket.timeout:
+                            continue
+                        conn.settimeout(2)
+                        try:
+                            if peer_uid(conn) != os.getuid():
+                                continue
+                            cmd = conn.recv(32)
+                            if cmd == b'restore':
+                                reply = conn
+                                break
+                            if cmd == b'query':
+                                free, total = memory(lib)
+                                remaining = f'{max(0, math.ceil(end-time.monotonic()))} s' if end else '手动释放'
+                                conn.send(f'PID {os.getpid()}，预占 {gib(held)}，ACL 空闲 {gib(free)} / {gib(total)}，{remaining}'.encode())
+                        except RuntimeError as exc:
+                            with contextlib.suppress(OSError):
+                                conn.send(f'ERROR {exc}'.encode())
+                        except OSError:
+                            pass
+                        finally:
+                            if conn is not reply:
+                                conn.close()
+        if args.dry_run:
+            startup.send(json.dumps([True, message]).encode())
+        if reply is not None:
+            reply.send(f'已释放 {gib(held)}'.encode())
+    except Exception as exc:
+        if reply is not None:
+            reply.send(f'ERROR {exc}'.encode())
+        elif startup.fileno() >= 0:
+            startup.send(json.dumps([False, str(exc)]).encode())
+        return 1
+    finally:
+        startup.close()
+        if reply is not None:
+            reply.close()
+    return 0
+
+
+def request(dev, cmd):
+    with channel() as s:
+        try:
+            s.connect(address(dev))
+        except ConnectionRefusedError:
+            return None
+        if peer_uid(s) != os.getuid():
+            raise PermissionError('其他用户持有此卡的预占进程')
+        try:
+            s.send(cmd.encode())
+            data = s.recv(4096).decode()
+        except (ConnectionResetError, BrokenPipeError) as exc:
+            raise RuntimeError('进程正在退出或已断开，稍后请重新 query') from exc
+        if not data or data.startswith('ERROR'):
+            raise RuntimeError(data or '后台进程未确认操作')
+        return data
+
+
+def apply(args):
+    workers = {}
+    success = False
+    try:
+        for dev in args.devices:
+            if request(dev, 'query') is not None:
+                raise RuntimeError(f'NPU {dev} 已预占，请先 restore')
+            check_idle(dev)
+        for dev in args.devices:
+            parent, child = socket.socketpair(type=socket.SOCK_SEQPACKET)
+            parent.settimeout(180)
+            with child:
+                p = subprocess.Popen([sys.executable, os.path.abspath(__file__), *sys.argv[1:],
+                                      '--worker', str(dev), str(child.fileno())],
+                                     pass_fds=(child.fileno(),), start_new_session=True,
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL)
+            workers[dev] = (p, parent)
+        for dev, (p, parent) in workers.items():
+            data = parent.recv(8192)
+            if not data:
+                raise RuntimeError(f'NPU {dev} 后台进程启动失败，检查 CANN 环境和设备状态')
+            ok, msg = json.loads(data)
+            if not ok:
+                raise RuntimeError(f'NPU {dev} {msg}')
+            print(f'NPU {dev}  {msg}', flush=True)
+        for dev, (p, _) in workers.items():
+            if args.dry_run:
+                if p.wait(timeout=30):
+                    raise RuntimeError(f'NPU {dev} 预演失败')
+            elif p.poll() is not None or request(dev, 'query') is None:
+                raise RuntimeError(f'NPU {dev} 预占进程已退出')
+        success = True
+    finally:
+        for p, s in workers.values():
+            s.close()
+            if not success and p.poll() is None:
+                p.terminate()
+        if workers and not success:
+            for p, _ in workers.values():
+                try:
+                    p.wait(timeout=60)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait()
+            print('已停止本次启动的全部进程，请用 query 核对。', file=sys.stderr)
+
+
+def main():
+    cli = argparse.ArgumentParser(description='Ascend 950DT 单机 HBM 预占工具，容量单位 GiB')
+    sub = cli.add_subparsers(dest='action', required=True)
+    for name in ('query', 'restore', 'apply'):
+        parser = sub.add_parser(name)
+        parser.add_argument('--devices', required=True, type=devices, help='例 6,7 或 4-7')
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument('--free-gib', type=size, help='每卡在申请完成时要保留的空闲量')
+    group.add_argument('--reserve-gib', type=size, help='每卡额外预占量')
+    parser.add_argument('--ttl', type=int, default=0, help='自动释放秒数，默认持续至 restore')
+    parser.add_argument('--dry-run', action='store_true', help='建立临时 ACL 上下文测算，跳过预占')
+    parser.add_argument('--worker', type=int, nargs=2, help=argparse.SUPPRESS)
+    args = cli.parse_args()
+    if args.action == 'apply':
+        if args.ttl < 0 or args.ttl > 31536000:
+            cli.error('ttl 范围为 0 到 31536000 秒')
+        if args.free_gib is not None and args.free_gib < GIB:
+            cli.error('至少保留 1 GiB')
+        if args.worker:
+            return worker(*args.worker, args)
+        def cancel(*_):
+            raise KeyboardInterrupt
+        signal.signal(signal.SIGTERM, cancel)
+        apply(args)
+        return 0
+    if args.action == 'restore':
+        failed = False
+        with ThreadPoolExecutor(max_workers=16) as pool:
+            jobs = {dev: pool.submit(request, dev, 'restore') for dev in args.devices}
+            for dev, job in jobs.items():
+                try:
+                    result = job.result() or '未发现预占进程'
+                    print(f'NPU {dev}  {result}')
+                except Exception as exc:
+                    failed = True
+                    print(f'NPU {dev}  {exc}', file=sys.stderr)
+        return int(failed)
+    host = None
+    failed = False
+    for dev in args.devices:
+        try:
+            result = request(dev, args.action)
+            if result is None:
+                if host is None:
+                    host = host_memory()
+                if dev not in host:
+                    raise RuntimeError('未找到设备，请检查 npu-smi info')
+                free, total = host[dev]
+                result = f'未发现预占进程，npu-smi 空闲 {gib(free)} / {gib(total)}'
+            print(f'NPU {dev}  {result}')
+        except Exception as exc:
+            failed = True
+            print(f'NPU {dev}  {exc}', file=sys.stderr)
+    return int(failed)
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except (Exception, KeyboardInterrupt) as exc:
+        sys.exit(f'memlimit: {exc or "已取消"}')

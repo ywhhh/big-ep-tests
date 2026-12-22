@@ -5,6 +5,7 @@
 - [Kimi K3.1 Pro EP64 Decode 完整测试流程](serving/kimi-k31-decode/README.md) 包含 4 机 64 卡部署、模拟 KV 和假权重、2T 读限速、72 GiB 容量模拟及[六组实测结果](serving/kimi-k31-decode/results/README.md)。
 - [MegaMoE 部署指南](megamoe/README.md) 包含镜像导入、单机 8 卡启动和计时口径。配套离线包位于同目录。
 - [HBM 带宽限制工具及使用方法](bandwidth/README.md) 包含编译、查看设备、干跑、限速、实测和恢复流程。作用对象是 NPU 的 HBM 读带宽。
+- [HBM 容量预占工具 memlimit](memlimit/README.md) 支持按目标空闲量或固定容量预占多卡 HBM，提供预演、查询、手动释放和定时释放。
 
 在仓库根目录编译带宽工具并检查设备：
 
