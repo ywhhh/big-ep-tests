@@ -1,5 +1,7 @@
 # Ascend 950DT 上运行 Kimi K3.1 Pro 和 GLM-5.3
 
+单独测试 Kimi Decode 时，见 [EP64 + localTP8 四机流程](kimi-k31-decode/README.md)。该流程使用假权重、模拟 KV 和合成接受长度，覆盖 128K 输入、1,024 输出下的带宽与显存容量对照。
+
 | 目标 | 机器与模型 | 从哪里开始 | 验证进度 |
 |---|---|---|---|
 | Kimi 真实权重、文本请求经 prefill 和 decode 返回 | 8 台 × 8 卡，W4A8_MXFP 主模型和兼容 DSpark draft | 第 1、2、5 节 | 官方 4P4D 配方，本地待联调 |

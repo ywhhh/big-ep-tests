@@ -1,0 +1,100 @@
+--- a/src/ported/vllm_ascend/core/kv_cache_interface.py
++++ b/src/ported/vllm_ascend/core/kv_cache_interface.py
+@@ -181,6 +181,10 @@
+     if getattr(kv_transfer_config, "kv_connector_module_path", None) is not None:
+         return False
+ 
++    # A local synthetic transfer writes directly to this worker's own pages.
++    from kv_bench_layout import matches
++    if matches(vllm_config):
++        return True
+     connector_name = getattr(kv_transfer_config, "kv_connector", None)
+     if connector_name == "MooncakeConnectorV2":
+         extra_config = getattr(kv_transfer_config, "kv_connector_extra_config", {})
+--- a/src/ported/vllm_ascend/core/recompute_scheduler.py
++++ b/src/ported/vllm_ascend/core/recompute_scheduler.py
+@@ -1040,6 +1040,8 @@
+             self._update_after_schedule(scheduler_output)
+         if getattr(self, "_enable_diagnostics", False):
+             print_scheduler_summary(self, scheduler_output)
++        from memory_kv import sample as _record_kv
++        _record_kv(self)
+         return scheduler_output
+ 
+     def update_from_output(
+--- a/src/ported/vllm_ascend/models/kimi_k3/recoverssm_config.py
++++ b/src/ported/vllm_ascend/models/kimi_k3/recoverssm_config.py
+@@ -51,7 +51,13 @@
+             f"Kimi RecoverSSM requires Mamba cache mode {expected_cache_mode} with this prefix caching setting"
+         )
+     transfer = vllm_config.kv_transfer_config
+-    if transfer is not None and transfer.kv_connector not in ("MooncakeConnectorV2", "MooncakePullConnector"):
++    simulated_bench = (
++        transfer is not None and transfer.kv_connector == "MultiConnector"
++        and transfer.kv_role == "kv_consumer"
++        and [x.get("kv_connector") for x in transfer.kv_connector_extra_config.get("connectors", [])]
++        == ["DecodeBenchConnector", "PreemptOffloadConnector"]
++    )
++    if transfer is not None and not simulated_bench and transfer.kv_connector not in ("MooncakeConnectorV2", "MooncakePullConnector"):
+         raise ValueError("KDA RecoverSSM KV transfer requires MooncakeConnectorV2 or MooncakePullConnector")
+     if transfer is not None and is_conv_state_dim_first():
+         raise ValueError("Kimi RecoverSSM Mooncake P/D requires SD convolution cache layout")
+--- a/src/ported/vllm_ascend/worker/worker.py
++++ b/src/ported/vllm_ascend/worker/worker.py
+@@ -1436,3 +1436,6 @@
+             if line.split(":")[-1].strip() != "OK":
+                 raise RuntimeError("NPU card health status is not OK")
+     return
++
++from memwrap import attach as _measure_boundaries
++_measure_boundaries(NPUWorker)
+--- a/runtime/vllm-0.34.0/vllm/entrypoints/launchers/dp_supervisor.py
++++ b/runtime/vllm-0.34.0/vllm/entrypoints/launchers/dp_supervisor.py
+@@ -28,6 +28,7 @@
+     decorate_logs,
+     kill_process_tree,
+     set_process_title,
++    set_env_var,
+ )
+ from vllm.v1.engine.utils import get_engine_process_shutdown_timeout
+ 
+@@ -252,7 +253,13 @@
+ def _run_vllm_dp_server(child_args: argparse.Namespace) -> None:
+     """Entrypoint function for the vLLM DP Server."""
+     configure_logging_from_args(child_args)
+-
++    # Full capacity used post-import binding. Keep that baseline separate.
++    if (os.getenv("KIMI_EP64_BENCH") == "1"
++            and os.getenv("KIMI_RESERVED_GIB", "0") != "72"
++            and len(child_args.device_ids) == 1):
++        import torch
++        import torch_npu
++        torch.npu.set_device(int(child_args.device_ids[0]))
+     # Create a fresh process group for the vLLM DP Server,
+     # so that CTRL-C is propagated cleanly.
+     os.setpgrp()
+@@ -405,7 +412,23 @@
+                 name=f"APIServer_DPRank_{child_args.data_parallel_rank}",
+                 args=(child_args,),
+             )
+-            process.start()
++            # EP64: restrict each spawned API and its descendants before imports.
++            # Preserve physical mapping even for a reordered device list.
++            if (os.getenv("KIMI_EP64_BENCH") == "1"
++                    and os.getenv("KIMI_RESERVED_GIB", "0") == "72"
++                    and len(child_args.device_ids) == 1
++                    and isinstance(child_args.device_ids[0], int)):
++                key = "ASCEND_RT_VISIBLE_DEVICES"
++                visible = os.getenv(key, "")
++                index = child_args.device_ids[0]
++                physical = visible.split(",")[index].strip() if visible else str(index)
++                if not physical:
++                    raise ValueError("Empty physical NPU slot for EP64 API server")
++                child_args.device_ids = [0]
++                with set_env_var(key, physical):
++                    process.start()
++            else:
++                process.start()
+             self._processes.append(process)
+ 
+     async def _probe_all_children(self) -> None:
